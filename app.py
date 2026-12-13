@@ -18,12 +18,12 @@ st.caption("Monthly demand diagnostics, seasonal patterns, multi-model forecasti
 
 
 # ---------------------------------------------------------
-# 1. SAMPLE FALLBACK DATA (IF CSV IS ALL ZEROS / MISSING)
+# 1. SAMPLE FALLBACK DATA (IF FILE IS ALL ZEROS / MISSING)
 # ---------------------------------------------------------
 @st.cache_data
-def generate_sample_pharma_data(months=69):
+def generate_sample_pharma_data(months=72):
     rng = np.random.default_rng(42)
-    dates = pd.date_range(start="2014-02-01", periods=months, freq="MS")
+    dates = pd.date_range(start="2020-01-01", periods=months, freq="MS")
     t = np.arange(months)
     m = dates.month
 
@@ -31,14 +31,14 @@ def generate_sample_pharma_data(months=69):
     trend = 1.0 + 0.004 * t
 
     base_profiles = {
-        "M01AB": (320.0, 25.0),
-        "M01AE": (540.0, 45.0),
-        "N02BA": (290.0, 20.0),
-        "N02BE": (1450.0, 120.0),
-        "N05B": (680.0, 40.0),
-        "N05C": (180.0, 18.0),
-        "R03": (490.0, 55.0),
-        "R06": (360.0, 35.0),
+        "M01AB": (340.0, 25.0),
+        "M01AE": (580.0, 45.0),
+        "N02BA": (300.0, 20.0),
+        "N02BE": (1520.0, 120.0),
+        "N05B": (710.0, 40.0),
+        "N05C": (195.0, 18.0),
+        "R03": (520.0, 55.0),
+        "R06": (390.0, 35.0),
     }
 
     df_sample = pd.DataFrame(index=dates)
@@ -51,23 +51,37 @@ def generate_sample_pharma_data(months=69):
 
 
 # ---------------------------------------------------------
-# 2. DATA LOADING & SMART CLEANING
+# 2. DATA LOADING (CSV & XLSX) & SMART CLEANING
 # ---------------------------------------------------------
-def find_default_csv(preferred_name="salesmonthly.csv"):
+def find_default_dataset():
     candidates = [
-        preferred_name,
-        os.path.join("data", preferred_name),
-        os.path.join("dataset", preferred_name),
+        "pharma_sales_2020_2025.xlsx",
+        "pharma_sales_2020_2025.csv",
+        "salesmonthly.csv",
+        os.path.join("data", "pharma_sales_2020_2025.xlsx"),
+        os.path.join("data", "pharma_sales_2020_2025.csv"),
+        os.path.join("data", "salesmonthly.csv"),
     ]
     for path in candidates:
         if os.path.exists(path):
             return path
 
-    csv_files = [f for f in os.listdir(".") if f.lower().endswith(".csv")]
-    return csv_files[0] if csv_files else None
+    data_files = [
+        f for f in os.listdir(".")
+        if f.lower().endswith((".csv", ".xlsx", ".xls"))
+    ]
+    return data_files[0] if data_files else None
 
 
-def smart_read_csv(source):
+def smart_read_table(source):
+    name = getattr(source, "name", None) or (source if isinstance(source, str) else "")
+    lower_name = str(name).lower()
+
+    if lower_name.endswith((".xlsx", ".xls")):
+        xls = pd.ExcelFile(source)
+        target_sheet = "Monthly_Sales_Data" if "Monthly_Sales_Data" in xls.sheet_names else xls.sheet_names[0]
+        return pd.read_excel(xls, sheet_name=target_sheet)
+
     try:
         df = pd.read_csv(source, sep=None, engine="python")
     except Exception:
@@ -109,11 +123,11 @@ def load_and_prepare_data(uploaded_file, resolved_path, use_sample_if_empty=True
     source_label = "Sample Pharma Dataset"
 
     if uploaded_file is not None:
-        df = smart_read_csv(uploaded_file)
+        df = smart_read_table(uploaded_file)
         source_label = f"Uploaded File: {uploaded_file.name}"
     elif resolved_path is not None:
-        df = smart_read_csv(resolved_path)
-        source_label = f"GitHub Repo File: {resolved_path}"
+        df = smart_read_table(resolved_path)
+        source_label = f"Repo File: {resolved_path}"
 
     if df is not None and not df.empty:
         df.columns = [str(c).strip() for c in df.columns]
@@ -131,10 +145,13 @@ def load_and_prepare_data(uploaded_file, resolved_path, use_sample_if_empty=True
             pivoted.index = pd.to_datetime(pivoted.index)
             num_df = pivoted.asfreq("MS").ffill().fillna(0).clip(lower=0)
         else:
-            # Case B: Wide format
+            # Case B: Wide format (e.g. datum + ATC columns + optional Monthly_Total & Total row)
             date_candidates = [c for c in df.columns if c.lower() in ["datum", "date", "month", "timestamp"]]
             date_col = date_candidates[0] if date_candidates else df.columns[0]
-            other_cols = [c for c in df.columns if c != date_col]
+            other_cols = [
+                c for c in df.columns
+                if c != date_col and c.lower() not in ["monthly_total", "total"]
+            ]
 
             parsed_dates = parse_dates_flexible(df[date_col])
             if parsed_dates.notna().sum() >= 2:
@@ -143,7 +160,7 @@ def load_and_prepare_data(uploaded_file, resolved_path, use_sample_if_empty=True
                 df = df.dropna(subset=["_dt"]).sort_values("_dt").set_index("_dt")
             else:
                 df = df.copy()
-                df.index = pd.date_range(start="2014-02-01", periods=len(df), freq="MS")
+                df.index = pd.date_range(start="2020-01-01", periods=len(df), freq="MS")
 
             num_df = pd.DataFrame(index=df.index)
             for col in other_cols:
@@ -162,7 +179,7 @@ def load_and_prepare_data(uploaded_file, resolved_path, use_sample_if_empty=True
             return num_df, source_label, False
 
     if use_sample_if_empty:
-        return generate_sample_pharma_data(69), "Built-in Pharma Consumption Dataset (Demo Mode)", True
+        return generate_sample_pharma_data(72), "Built-in Pharma Consumption Dataset (Demo Mode)", True
 
     raise ValueError("Valid non-zero dataset kidaikkala.")
 
@@ -179,10 +196,10 @@ atc_names = {
 }
 
 st.sidebar.header("📂 Data & Forecast Controls")
-default_csv_path = find_default_csv("salesmonthly.csv")
-uploaded_file = st.sidebar.file_uploader("Upload / Override CSV", type=["csv"])
+default_file_path = find_default_dataset()
+uploaded_file = st.sidebar.file_uploader("Upload / Override CSV or Excel", type=["csv", "xlsx", "xls"])
 
-data, data_source, used_fallback = load_and_prepare_data(uploaded_file, default_csv_path, use_sample_if_empty=True)
+data, data_source, used_fallback = load_and_prepare_data(uploaded_file, default_file_path, use_sample_if_empty=True)
 st.sidebar.success(f"✅ Active Data: `{data_source}` ({len(data)} rows, {len(data.columns)} cols)")
 
 categories = list(data.columns)
@@ -459,4 +476,3 @@ with tab3:
         sns.heatmap(corr_sub, annot=True, fmt=".2f", cmap="coolwarm", center=0, vmin=-1, vmax=1, ax=ax_c)
         plt.tight_layout()
         st.pyplot(fig_c, clear_figure=True)
-        
