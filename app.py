@@ -1,777 +1,315 @@
-from pathlib import Path
 import numpy as np
 import pandas as pd
-import plotly.express as px
-import plotly.graph_objects as go
-from sklearn.ensemble import RandomForestRegressor
-from sklearn.metrics import mean_absolute_error
+import matplotlib.pyplot as plt
+import seaborn as sns
 import streamlit as st
+from sklearn.ensemble import RandomForestRegressor, GradientBoostingRegressor
+from sklearn.metrics import mean_absolute_error, mean_squared_error
+from statsmodels.tsa.seasonal import seasonal_decompose
 
 st.set_page_config(
-    page_title="Medicine Utilization Pattern & Diagnostic Analysis",
-    page_icon="💊",
-    layout="wide",
+    page_title="Pharmaceutical Consumption Insights & Future Trend Prediction",
+    layout="wide"
 )
 
+st.title("💊 Pharmaceutical Consumption Insights & Future Trend Prediction")
+st.caption("Monthly demand diagnostics, seasonal patterns, multi-model forecasting, and stock planning")
 
-def _detect_date_column(df: pd.DataFrame) -> str | None:
-    """Finds a date or month column if present."""
-    candidates = ["Datum", "datum", "Date", "date", "Month", "month", "DS", "ds"]
-    for col in candidates:
-        if col in df.columns:
-            return col
+
+# ---------------------------------------------------------
+# 1. DATA LOADING & STANDARDIZATION
+# ---------------------------------------------------------
+@st.cache_data
+def load_and_prepare_data(uploaded_file, default_path="salesmonthly.csv"):
+    if uploaded_file is not None:
+        df = pd.read_csv(uploaded_file)
+    else:
+        df = pd.read_csv(default_path)
+
+    df.columns = [c.strip() for c in df.columns]
+
+    # Case A: Long format (Date / Datum, Category / Drug, Sales / Quantity)
+    lower_cols = {c.lower(): c for c in df.columns}
+    if {"category", "sales"}.issubset(lower_cols.keys()) or {"drug", "quantity"}.issubset(lower_cols.keys()):
+        date_col = lower_cols.get("datum") or lower_cols.get("date") or df.columns[0]
+        cat_col = lower_cols.get("category") or lower_cols.get("drug")
+        val_col = lower_cols.get("sales") or lower_cols.get("quantity")
+        df[date_col] = pd.to_datetime(df[date_col], errors="coerce")
+        df = df.dropna(subset=[date_col]).sort_values(date_col)
+        pivoted = df.pivot_table(index=date_col, columns=cat_col, values=val_col, aggfunc="sum", fill_value=0)
+        pivoted.index = pd.to_datetime(pivoted.index)
+        return pivoted.asfreq("MS").ffill().fillna(0)
+
+    # Case B: Wide format (Datum / Date column + numeric medicine category columns)
+    date_candidates = [c for c in df.columns if c.lower() in ["datum", "date", "month", "timestamp"]]
+    date_col = date_candidates[0] if date_candidates else df.columns[0]
+
+    df[date_col] = pd.to_datetime(df[date_col], errors="coerce")
+    df = df.dropna(subset=[date_col]).sort_values(date_col).set_index(date_col)
+
+    # Keep only numeric columns as categories
+    num_df = df.select_dtypes(include=[np.number]).copy()
     for col in df.columns:
-        if pd.api.types.is_datetime64_any_dtype(df[col]):
-            return col
-    return None
+        if col not in num_df.columns:
+            converted = pd.to_numeric(df[col], errors="coerce")
+            if converted.notna().sum() > len(df) * 0.5:
+                num_df[col] = converted
+
+    num_df.index = pd.to_datetime(num_df.index)
+    num_df = num_df.asfreq("MS").interpolate(method="linear").fillna(0)
+    num_df = num_df.clip(lower=0)
+    return num_df
 
 
-def _get_medicine_columns(df: pd.DataFrame, date_col: str | None) -> list[str]:
-    """Extracts numeric medicine columns excluding helper or time columns."""
-    exclude = {
-        date_col,
-        "Year",
-        "year",
-        "Month_Num",
-        "month_num",
-        "Quarter",
-        "quarter",
-        "Total",
-        "total",
-    }
-    numeric_cols = df.select_dtypes(include=[np.number]).columns.tolist()
-    return [c for c in numeric_cols if c not in exclude and df[c].fillna(0).sum() > 0]
+st.sidebar.header("📂 Data & Forecast Controls")
+uploaded_file = st.sidebar.file_uploader("Upload salesmonthly.csv", type=["csv"])
+
+try:
+    data = load_and_prepare_data(uploaded_file)
+except Exception as e:
+    st.error(f"Dataset load panradhula issue: {e}. Please upload 'salesmonthly.csv'.")
+    st.stop()
+
+if data.empty or len(data.columns) == 0:
+    st.warning("Valid numeric medicine category columns kidaikkala. Check your CSV.")
+    st.stop()
+
+categories = list(data.columns)
+selected_cat = st.sidebar.selectbox("Select Medicine Category", categories)
+horizon_months = st.sidebar.slider("Forecast Horizon (Months)", min_value=1, max_value=12, value=6)
+
+st.sidebar.subheader("🎛️ What-If Stock Simulator")
+surge_pct = st.sidebar.slider("Expected Demand Surge (%)", min_value=-20, max_value=60, value=10, step=5)
+safety_buffer_pct = st.sidebar.slider("Safety Stock Buffer (%)", min_value=5, max_value=40, value=15, step=5)
+lead_time_months = st.sidebar.slider("Supplier Lead Time (Months)", min_value=1, max_value=3, value=1)
+
+
+# ---------------------------------------------------------
+# 2. FEATURE ENGINEERING & MULTI-MODEL FORECASTING
+# ---------------------------------------------------------
+def create_lag_features(series: pd.Series, lags=6):
+    feat_df = pd.DataFrame({"y": series})
+    for i in range(1, lags + 1):
+        feat_df[f"lag_{i}"] = series.shift(i)
+    feat_df["roll_mean_3"] = series.shift(1).rolling(3).mean()
+    feat_df["roll_std_3"] = series.shift(1).rolling(3).std()
+    feat_df["month"] = feat_df.index.month
+    feat_df["sin_month"] = np.sin(2 * np.pi * feat_df["month"] / 12)
+    feat_df["cos_month"] = np.cos(2 * np.pi * feat_df["month"] / 12)
+    return feat_df.dropna()
 
 
 @st.cache_data
-def load_dataset(uploaded_file) -> pd.DataFrame:
-    """Loads uploaded CSV or falls back to local salesmonthly.csv if present."""
-    if uploaded_file is not None:
-        raw_df = pd.read_csv(uploaded_file)
-    else:
-        local_candidates = [Path("salesmonthly.csv"), Path("data/salesmonthly.csv")]
-        found_path = next((p for p in local_candidates if p.exists()), None)
-        if found_path is None:
-            return pd.DataFrame()
-        raw_df = pd.read_csv(found_path)
+def train_and_forecast(series: pd.Series, steps: int):
+    lags = min(6, max(2, len(series) // 4))
+    feat_df = create_lag_features(series, lags=lags)
 
-    df = raw_df.copy()
-    date_col = _detect_date_column(df)
-    if date_col is not None:
-        df[date_col] = pd.to_datetime(df[date_col], errors="coerce")
-        df = df.dropna(subset=[date_col]).sort_values(date_col).reset_index(drop=True)
-        if date_col != "Datum":
-            df = df.rename(columns={date_col: "Datum"})
+    X = feat_df.drop(columns=["y"])
+    y = feat_df["y"]
 
-    med_cols = _get_medicine_columns(df, "Datum" if "Datum" in df.columns else None)
-    for col in med_cols:
-        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
+    # Train/Test split (last 20% or at least 3 months for validation)
+    test_size = max(3, min(12, int(len(feat_df) * 0.2)))
+    if len(feat_df) <= test_size + 2:
+        test_size = 1
 
-    return df
+    X_train, X_test = X.iloc[:-test_size], X.iloc[-test_size:]
+    y_train, y_test = y.iloc[:-test_size], y.iloc[-test_size:]
 
-
-def _classify_abc(share_series: pd.Series) -> pd.Series:
-    """Classifies items into A (top 80%), B (next 15%), C (remaining 5%)."""
-    sorted_shares = share_series.sort_values(ascending=False)
-    cum_share = sorted_shares.cumsum()
-    labels: dict[str, str] = {}
-    for med, c_val in cum_share.items():
-        if c_val <= 0.80:
-            labels[med] = "A"
-        elif c_val <= 0.95:
-            labels[med] = "B"
-        else:
-            labels[med] = "C"
-    return pd.Series(labels)
-
-
-def _classify_xyz(cv_series: pd.Series) -> pd.Series:
-    """Classifies demand variability using Coefficient of Variation (CV = std / mean)."""
-    labels: dict[str, str] = {}
-    for med, cv in cv_series.items():
-        if pd.isna(cv):
-            labels[med] = "Z"
-        elif cv < 0.50:
-            labels[med] = "X"
-        elif cv <= 1.00:
-            labels[med] = "Y"
-        else:
-            labels[med] = "Z"
-    return pd.Series(labels)
-
-
-def _action_recommendation(abc_xyz: str) -> str:
-    """Returns prescriptive inventory rule for an ABC-XYZ code."""
-    rules = {
-        "AX": "High volume & steady: Auto-reorder with tight safety stock (15–20%).",
-        "AY": "High volume & seasonal spikes: Keep 30% buffer before peak months.",
-        "AZ": "High volume & erratic: Frequent review + dynamic buffer (35–40%).",
-        "BX": "Moderate & steady: Standard periodic replenishment cycle.",
-        "BY": "Moderate & variable: Monitor monthly trend & keep 20–25% buffer.",
-        "BZ": "Moderate & spiky: Order cautiously; verify outbreak/campaign triggers.",
-        "CX": "Low volume & steady: Batch order infrequently to reduce handling cost.",
-        "CY": "Low volume & variable: Keep minimal stock; order on threshold.",
-        "CZ": "Low volume & irregular: Strict on-demand / low-stock to prevent expiry.",
-    }
-    return rules.get(abc_xyz, "Review demand pattern and set custom reorder point.")
-
-
-def detect_anomalies(
-    df: pd.DataFrame, med_col: str, has_date: bool, z_threshold: float = 2.0
-) -> pd.DataFrame:
-    """Detects statistical spikes and drops using Z-score relative to historical mean/std."""
-    series = df[med_col].astype(float)
-    mean_val = float(series.mean())
-    std_val = float(series.std())
-
-    if std_val == 0 or np.isnan(std_val):
-        return pd.DataFrame(columns=["Period", "Volume", "Z-Score", "Anomaly Type"])
-
-    z_scores = (series - mean_val) / std_val
-    periods = (
-        df["Datum"].dt.strftime("%Y-%m")
-        if has_date
-        else [f"Row {i + 1}" for i in range(len(series))]
-    )
-
-    records = []
-    for p, val, z in zip(periods, series.values, z_scores.values):
-        if abs(z) >= z_threshold:
-            records.append({
-                "Period": p,
-                "Volume": round(float(val), 1),
-                "Z-Score": round(float(z), 2),
-                "Anomaly Type": "Spike (+Anomaly)" if z > 0 else "Drop (-Anomaly)",
-            })
-
-    return pd.DataFrame(records)
-
-
-def forecast_with_baseline_and_band(
-    series: pd.Series, horizon_months: int = 3
-) -> dict[str, object]:
-    """
-    Compares RandomForestRegressor against a 3-Month Rolling Baseline
-    and computes a growing confidence range (Lower - Upper band).
-    """
-    clean = series.astype(float).reset_index(drop=True)
-    n = len(clean)
-    if n < 4:
-        last_val = float(clean.iloc[-1]) if n > 0 else 0.0
-        rf_fc = [round(last_val, 2)] * horizon_months
-        base_fc = [round(last_val, 2)] * horizon_months
-        spread = max(5.0, last_val * 0.15)
-        low_fc = [round(max(0.0, v - spread), 2) for v in rf_fc]
-        high_fc = [round(v + spread, 2) for v in rf_fc]
-        return {
-            "rf_forecast": rf_fc,
-            "baseline_forecast": base_fc,
-            "lower_band": low_fc,
-            "upper_band": high_fc,
-            "rf_mae": None,
-            "base_mae": None,
-        }
-
-    lags = min(3, n - 1)
-    rows = []
-    targets = []
-    for idx in range(lags, n):
-        rows.append([clean.iloc[idx - k] for k in range(1, lags + 1)])
-        targets.append(clean.iloc[idx])
-
-    X_train = np.array(rows)
-    y_train = np.array(targets)
-
-    model = RandomForestRegressor(n_estimators=150, random_state=42)
-    model.fit(X_train, y_train)
-
-    rf_mae: float | None = None
-    base_mae: float | None = None
-    band_unit = max(5.0, float(clean.std()) * 0.25)
-
-    split = max(2, int(len(X_train) * 0.8))
-    if split < len(X_train):
-        val_model = RandomForestRegressor(n_estimators=150, random_state=42)
-        val_model.fit(X_train[:split], y_train[:split])
-        rf_preds_val = val_model.predict(X_train[split:])
-        # Baseline validation prediction = mean of lag features in X_train[split:]
-        base_preds_val = np.mean(X_train[split:], axis=1)
-
-        rf_mae = float(mean_absolute_error(y_train[split:], rf_preds_val))
-        base_mae = float(mean_absolute_error(y_train[split:], base_preds_val))
-        band_unit = max(rf_mae, 1.0)
-
-    # Multi-step RF forecast
-    history_rf = list(clean.values)
-    rf_fc: list[float] = []
-    for _ in range(horizon_months):
-        feat = np.array([[history_rf[-k] for k in range(1, lags + 1)]])
-        pred_next = max(0.0, float(model.predict(feat)[0]))
-        rf_fc.append(round(pred_next, 2))
-        history_rf.append(pred_next)
-
-    # Multi-step 3-month rolling baseline forecast
-    history_base = list(clean.values)
-    base_fc: list[float] = []
-    for _ in range(horizon_months):
-        window_mean = float(np.mean(history_base[-3:]))
-        val = max(0.0, window_mean)
-        base_fc.append(round(val, 2))
-        history_base.append(val)
-
-    # Confidence band widens slightly across future steps (sqrt scaling)
-    low_fc: list[float] = []
-    high_fc: list[float] = []
-    for step_idx, val in enumerate(rf_fc, start=1):
-        margin = band_unit * np.sqrt(step_idx)
-        low_fc.append(round(max(0.0, val - margin), 2))
-        high_fc.append(round(val + margin, 2))
-
-    return {
-        "rf_forecast": rf_fc,
-        "baseline_forecast": base_fc,
-        "lower_band": low_fc,
-        "upper_band": high_fc,
-        "rf_mae": rf_mae,
-        "base_mae": base_mae,
+    models = {
+        "Random Forest": RandomForestRegressor(n_estimators=200, random_state=42),
+        "Gradient Boosting": GradientBoostingRegressor(n_estimators=150, learning_rate=0.05, random_state=42),
     }
 
+    metrics = {}
+    fitted_models = {}
 
-# ---------------------------------------------------------
-# SIDEBAR CONTROLS
-# ---------------------------------------------------------
-st.title("💊 Medicine Utilization Pattern & Diagnostic Analysis")
-st.caption(
-    "Trend diagnostics, anomaly detection, RF vs. baseline model comparison with confidence band, "
-    "and decision intelligence (ABC-XYZ, What-If Simulator, Per-Medicine Override & CSV Export)."
+    for name, model in models.items():
+        model.fit(X_train, y_train)
+        preds_test = np.clip(model.predict(X_test), a_min=0, a_max=None)
+        rmse = float(np.sqrt(mean_squared_error(y_test, preds_test)))
+        mae = float(mean_absolute_error(y_test, preds_test))
+        metrics[name] = {"RMSE": rmse, "MAE": mae}
+        fitted_models[name] = model
+
+    # Pick best model by lowest RMSE
+    best_name = min(metrics, key=lambda k: metrics[k]["RMSE"])
+    best_model = fitted_models[best_name]
+
+    # Refit best model on full feature set for future forecasting
+    best_model.fit(X, y)
+
+    history = series.copy()
+    future_dates = pd.date_range(start=series.index[-1] + pd.offsets.MonthBegin(1), periods=steps, freq="MS")
+    future_preds = []
+
+    for dt in future_dates:
+        row = {}
+        for i in range(1, lags + 1):
+            row[f"lag_{i}"] = float(history.iloc[-i])
+        row["roll_mean_3"] = float(history.iloc[-3:].mean())
+        row["roll_std_3"] = float(history.iloc[-3:].std()) if len(history) >= 3 else 0.0
+        row["month"] = dt.month
+        row["sin_month"] = float(np.sin(2 * np.pi * dt.month / 12))
+        row["cos_month"] = float(np.cos(2 * np.pi * dt.month / 12))
+
+        X_next = pd.DataFrame([row])[X.columns].fillna(0)
+        pred_val = float(np.clip(best_model.predict(X_next)[0], a_min=0, a_max=None))
+        future_preds.append(pred_val)
+        history = pd.concat([history, pd.Series([pred_val], index=[dt])])
+
+    forecast_df = pd.DataFrame({
+        "Month": future_dates,
+        "Base_Forecast": future_preds
+    }).set_index("Month")
+
+    return metrics, best_name, forecast_df
+
+
+cat_series = data[selected_cat]
+metrics, best_model_name, forecast_df = train_and_forecast(cat_series, horizon_months)
+
+# Apply What-If Scenario Simulator
+forecast_df["Adjusted_Demand"] = forecast_df["Base_Forecast"] * (1 + surge_pct / 100.0)
+forecast_df["Safety_Stock"] = forecast_df["Adjusted_Demand"] * (safety_buffer_pct / 100.0)
+forecast_df["Recommended_Order_Qty"] = np.ceil(
+    (forecast_df["Adjusted_Demand"] * lead_time_months) + forecast_df["Safety_Stock"]
 )
 
-with st.sidebar:
-    st.header("Data & Model Settings")
-    uploaded_csv = st.file_uploader("Upload salesmonthly.csv", type=["csv"])
-    forecast_horizon = st.slider("Forecast Horizon (Months)", min_value=1, max_value=6, value=3)
-    z_thresh = st.slider("Anomaly Z-Score Threshold (±σ)", min_value=1.5, max_value=3.0, value=2.0, step=0.25)
+avg_hist = cat_series.mean()
+conditions = [
+    forecast_df["Adjusted_Demand"] >= avg_hist * 1.15,
+    forecast_df["Adjusted_Demand"] <= avg_hist * 0.85,
+]
+choices = ["🔴 High Demand Alert", "🟢 Low Demand"]
+forecast_df["Stock_Status"] = np.select(conditions, choices, default="🟡 Normal Demand")
 
-df = load_dataset(uploaded_csv)
 
-if df.empty:
-    st.info("Please upload **salesmonthly.csv** using the sidebar uploader to begin analysis.")
-    st.stop()
+# ---------------------------------------------------------
+# 3. ACTIONABLE INSIGHTS ENGINE
+# ---------------------------------------------------------
+total_all = data.sum().sum()
+cat_totals = data.sum().sort_values(ascending=False)
+pareto_share = (cat_totals.loc[selected_cat] / total_all * 100) if total_all > 0 else 0.0
 
-has_date = "Datum" in df.columns
-med_cols = _get_medicine_columns(df, "Datum" if has_date else None)
+monthly_avg_by_month = cat_series.groupby(cat_series.index.month).mean()
+peak_month_num = int(monthly_avg_by_month.idxmax())
+peak_month_name = pd.to_datetime(f"2026-{peak_month_num:02d}-01").strftime("%B")
+peak_ratio_pct = ((monthly_avg_by_month.max() - cat_series.mean()) / max(cat_series.mean(), 1e-6)) * 100
 
-if not med_cols:
-    st.error("No numeric medicine columns with positive values were found in the dataset.")
-    st.stop()
+cv_pct = (cat_series.std() / max(cat_series.mean(), 1e-6)) * 100
+next_month_order = int(forecast_df["Recommended_Order_Qty"].iloc[0])
 
-with st.sidebar:
-    selected_med = st.selectbox("Focus Medicine (Tabs 1 & 2)", options=med_cols)
+st.subheader("💡 Automated Consumption & Trend Insights")
+col_i1, col_i2, col_i3, col_i4 = st.columns(4)
+col_i1.metric("Total Volume Share", f"{pareto_share:.1f}%")
+col_i2.metric("Peak Season Month", f"{peak_month_name}", f"{peak_ratio_pct:+.1f}% vs avg")
+col_i3.metric("Demand Volatility (CV)", f"{cv_pct:.1f}%")
+col_i4.metric("Next Month Order Qty", f"{next_month_order:,}", f"Best: {best_model_name}")
 
-tab1, tab2, tab3, tab4, tab5 = st.tabs([
-    "1. Trend, Anomalies & Forecast",
-    "2. Seasonality & Patterns",
-    "3. Cross-Category Correlation",
-    "4. Multi-Month Forecast & Data",
-    "5. Inventory Risk, Simulator & Export",
+st.info(
+    f"**Actionable Takeaways for `{selected_cat}`:**\n"
+    f"- **Volume Impact:** Contributes **{pareto_share:.1f}%** of overall pharmaceutical consumption.\n"
+    f"- **Seasonal Pattern:** Peaks around **{peak_month_name}** ({peak_ratio_pct:+.1f}% relative to overall average); plan stock ahead of peak.\n"
+    f"- **Volatility & Risk:** Coefficient of variation is **{cv_pct:.1f}%** — with a **{surge_pct}%** surge and **{safety_buffer_pct}%** buffer, next month's suggested order is **{next_month_order:,}** units."
+)
+
+
+# ---------------------------------------------------------
+# 4. TABS FOR DIAGNOSTICS, FORECAST & PARETO
+# ---------------------------------------------------------
+tab1, tab2, tab3 = st.tabs([
+    "📈 Future Forecast & Simulator",
+    "🔥 Seasonality & Decomposition",
+    "📊 Pareto (80/20) & Correlations"
 ])
 
-# ---------------------------------------------------------
-# TAB 1: TREND, ANOMALIES, MODEL COMPARISON & CONFIDENCE BAND
-# ---------------------------------------------------------
 with tab1:
-    st.subheader(f"Trend, Anomalies & Forecast — {selected_med}")
-    x_axis = df["Datum"] if has_date else df.index
-    y_series = df[selected_med]
+    st.markdown(f"### Forecast for **{selected_cat}** (Selected Model: **{best_model_name}**)")
 
-    mom_pct = y_series.pct_change() * 100.0
-    roll_3m = y_series.rolling(window=3, min_periods=1).mean()
-    fc_pack = forecast_with_baseline_and_band(y_series, horizon_months=forecast_horizon)
-    anomalies_df = detect_anomalies(df, selected_med, has_date, z_threshold=z_thresh)
+    fig, ax = plt.subplots(figsize=(10, 4))
+    ax.plot(cat_series.index, cat_series.values, label="Historical Consumption", marker="o", markersize=3)
+    ax.plot(forecast_df.index, forecast_df["Base_Forecast"], label="Base Forecast", linestyle="--", marker="s", markersize=4)
+    ax.plot(forecast_df.index, forecast_df["Adjusted_Demand"], label=f"Scenario Forecast ({surge_pct:+d}%)", linewidth=2.2, marker="^", markersize=5)
+    ax.set_ylabel("Units Sold")
+    ax.set_xlabel("Month")
+    ax.legend()
+    ax.grid(True, alpha=0.3)
+    st.pyplot(fig)
 
-    rf_fc = fc_pack["rf_forecast"]
-    base_fc = fc_pack["baseline_forecast"]
-    low_fc = fc_pack["lower_band"]
-    high_fc = fc_pack["upper_band"]
-    rf_mae = fc_pack["rf_mae"]
-    base_mae = fc_pack["base_mae"]
-
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Latest Month Volume", f"{y_series.iloc[-1]:,.1f}")
-    latest_mom = mom_pct.iloc[-1]
-    m2.metric("Latest MoM Change", "N/A" if pd.isna(latest_mom) else f"{latest_mom:+.1f}%")
-    m3.metric("RF MAE vs. Baseline MAE", (
-        "N/A"
-        if rf_mae is None or base_mae is None
-        else f"{rf_mae:,.1f} vs {base_mae:,.1f}"
-    ))
-    m4.metric("Detected Anomalies", f"{len(anomalies_df)}")
-
-    # Build combined historical + forecast + confidence band chart
-    fig_comb = go.Figure()
-
-    fig_comb.add_trace(
-        go.Scatter(
-            x=x_axis,
-            y=y_series.values,
-            mode="lines+markers",
-            name="Actual Volume",
-        )
-    )
-    fig_comb.add_trace(
-        go.Scatter(
-            x=x_axis,
-            y=roll_3m.values,
-            mode="lines",
-            name="3M Rolling Avg",
-            line={"dash": "dot"},
-        )
-    )
-
-    if not anomalies_df.empty:
-        anom_mask = pd.Series(False, index=df.index)
-        period_labels = (
-            df["Datum"].dt.strftime("%Y-%m")
-            if has_date
-            else pd.Series([f"Row {i + 1}" for i in range(len(df))], index=df.index)
-        )
-        anom_mask = period_labels.isin(anomalies_df["Period"])
-        fig_comb.add_trace(
-            go.Scatter(
-                x=df.loc[anom_mask, "Datum"] if has_date else df.index[anom_mask],
-                y=df.loc[anom_mask, selected_med],
-                mode="markers",
-                name=f"Anomaly (|Z| >= {z_thresh})",
-                marker={"size": 11, "symbol": "diamond", "color": "#E53935"},
-            )
-        )
-
-    # Future step labels
-    if has_date and len(df["Datum"]) > 0:
-        last_dt = df["Datum"].iloc[-1]
-        future_x = [last_dt + pd.DateOffset(months=i) for i in range(1, forecast_horizon + 1)]
-    else:
-        future_x = [f"Month +{i}" for i in range(1, forecast_horizon + 1)]
-
-    # Shaded confidence band
-    fig_comb.add_trace(
-        go.Scatter(
-            x=list(future_x) + list(reversed(list(future_x))),
-            y=list(high_fc) + list(reversed(list(low_fc))),
-            fill="toself",
-            fillcolor="rgba(25, 118, 210, 0.16)",
-            line={"color": "rgba(255,255,255,0)"},
-            name="Confidence Band (Lower–Upper)",
-        )
-    )
-    fig_comb.add_trace(
-        go.Scatter(
-            x=future_x,
-            y=rf_fc,
-            mode="lines+markers",
-            name="RF Forecast",
-            line={"color": "#1565C0", "width": 3},
-        )
-    )
-    fig_comb.add_trace(
-        go.Scatter(
-            x=future_x,
-            y=base_fc,
-            mode="lines+markers",
-            name="3M Baseline Forecast",
-            line={"color": "#FB8C00", "dash": "dash"},
-        )
-    )
-
-    fig_comb.update_layout(
-        height=400,
-        title=f"{selected_med} — Historical Trend, Anomalies & Multi-Model Forecast",
-        xaxis_title="Period",
-        yaxis_title="Utilization Volume",
-    )
-    st.plotly_chart(fig_comb, width="stretch")
-
-    c_left, c_right = st.columns(2)
-    with c_left:
-        st.markdown(f"**Forecast Comparison & Confidence Range ({selected_med}):**")
-        fc_comp_df = pd.DataFrame({
-            "Step": [f"Month +{i}" for i in range(1, forecast_horizon + 1)],
-            "RF Forecast": rf_fc,
-            "3M Baseline": base_fc,
-            "Lower Band": low_fc,
-            "Upper Band": high_fc,
-        })
-        st.dataframe(fc_comp_df, hide_index=True, width="stretch")
-
-    with c_right:
-        st.markdown(f"**Detected Anomalies (|Z| >= {z_thresh}):**")
-        if anomalies_df.empty:
-            st.info("No extreme anomalies detected at the current Z-score threshold.")
-        else:
-            st.dataframe(anomalies_df, hide_index=True, width="stretch")
-
-# ---------------------------------------------------------
-# TAB 2: SEASONALITY & PATTERNS
-# ---------------------------------------------------------
-with tab2:
-    st.subheader(f"Seasonality & Monthly Pattern — {selected_med}")
-    if has_date:
-        season_df = df.copy()
-        season_df["Month_Name"] = season_df["Datum"].dt.strftime("%b")
-        season_df["Month_Num"] = season_df["Datum"].dt.month
-        monthly_avg = (
-            season_df.groupby(["Month_Num", "Month_Name"], as_index=False)[selected_med]
-            .mean()
-            .sort_values("Month_Num")
-        )
-        fig_season = px.bar(
-            monthly_avg,
-            x="Month_Name",
-            y=selected_med,
-            title=f"Average Utilization by Calendar Month ({selected_med})",
-        )
-        fig_season.update_layout(height=380)
-        st.plotly_chart(fig_season, width="stretch")
-    else:
-        st.warning("No date column (`Datum`) found for calendar seasonality breakdown.")
-
-# ---------------------------------------------------------
-# TAB 3: CROSS-CATEGORY CORRELATION
-# ---------------------------------------------------------
-with tab3:
-    st.subheader("Cross-Category Utilization Correlation")
-    if len(med_cols) >= 2:
-        corr_df = df[med_cols].corr().round(2)
-        fig_corr = px.imshow(
-            corr_df,
-            text_auto=True,
-            aspect="auto",
-            color_continuous_scale="Blues",
-            title="Medicine-to-Medicine Correlation Matrix",
-        )
-        fig_corr.update_layout(height=420)
-        st.plotly_chart(fig_corr, width="stretch")
-        st.dataframe(corr_df, width="stretch")
-    else:
-        st.info("At least two medicine columns are needed to compute correlation.")
-
-# ---------------------------------------------------------
-# TAB 4: MULTI-MONTH FORECAST & CLEANED DATASET
-# ---------------------------------------------------------
-with tab4:
-    st.subheader("Multi-Month Forecast & Cleaned Dataset")
-    all_forecasts: dict[str, list[float]] = {}
-    for col in med_cols:
-        pack = forecast_with_baseline_and_band(df[col], horizon_months=forecast_horizon)
-        all_forecasts[col] = pack["rf_forecast"]  # type: ignore[assignment]
-
-    forecast_summary = pd.DataFrame(
-        all_forecasts,
-        index=[f"Month +{i}" for i in range(1, forecast_horizon + 1)],
-    )
-    forecast_summary.index.name = "Forecast Step"
-    st.dataframe(forecast_summary, width="stretch")
-
-    st.markdown("### Cleaned Dataset Preview")
-    st.dataframe(df.tail(24), width="stretch", hide_index=True)
-
-# ---------------------------------------------------------
-# TAB 5: INVENTORY RISK, SIMULATOR, OVERRIDE & CSV EXPORT
-# ---------------------------------------------------------
-with tab5:
-    st.subheader("5. Inventory Risk, What-If Simulator & Executive Export")
-    st.caption(
-        "Prescriptive decision layer: test outbreak/supply shocks, classify ABC-XYZ risk, "
-        "override individual medicine stock/cost, and export the action report."
-    )
-
-    st.markdown("### A. What-If Outbreak & Supply Chain Simulator")
-    c1, c2, c3, c4 = st.columns(4)
-
+    c1, c2 = st.columns([1, 2])
     with c1:
-        scenario_preset = st.selectbox(
-            "Scenario Preset",
-            options=[
-                "Normal Baseline (0% Surge)",
-                "Monsoon / Flu Surge (+35%)",
-                "Severe Outbreak (+65%)",
-                "Post-Season Dip (-20%)",
-            ],
-        )
-
-    preset_surge_map = {
-        "Normal Baseline (0% Surge)": 0,
-        "Monsoon / Flu Surge (+35%)": 35,
-        "Severe Outbreak (+65%)": 65,
-        "Post-Season Dip (-20%)": -20,
-    }
-    default_surge = preset_surge_map[scenario_preset]
+        st.markdown("#### 🤖 Model Comparison (Validation)")
+        comp_df = pd.DataFrame(metrics).T.round(2)
+        st.dataframe(comp_df, use_container_width=True)
 
     with c2:
-        surge_pct = st.slider(
-            "Demand Surge / Shift (%)",
-            min_value=-50,
-            max_value=150,
-            value=default_surge,
-            step=5,
-        )
+        st.markdown("#### 📦 Forecast & Stock Recommendation Table")
+        display_df = forecast_df.copy()
+        display_df.index = display_df.index.strftime("%Y-%m")
+        for col in ["Base_Forecast", "Adjusted_Demand", "Safety_Stock", "Recommended_Order_Qty"]:
+            display_df[col] = display_df[col].round(0).astype(int)
+        st.dataframe(display_df, use_container_width=True)
 
-    with c3:
-        stock_months_cover = st.slider(
-            "Default Stock Cover (Months of Normal Demand)",
-            min_value=0.5,
-            max_value=6.0,
-            value=2.0,
-            step=0.5,
-        )
-
-    with c4:
-        supplier_delay_days = st.slider(
-            "Supplier Lead-Time Delay (Days)",
-            min_value=0,
-            max_value=45,
-            value=7,
-            step=1,
-        )
-
-    recent_df = df.tail(12) if len(df) >= 12 else df
-    total_vol = recent_df[med_cols].sum()
-    grand_total = float(total_vol.sum())
-    vol_share = total_vol / grand_total if grand_total > 0 else total_vol * 0.0
-
-    mean_monthly = recent_df[med_cols].mean()
-    std_monthly = recent_df[med_cols].std().fillna(0.0)
-    cv_series = pd.Series(
-        np.where(mean_monthly > 0, std_monthly / mean_monthly, 0.0),
-        index=med_cols,
-    )
-
-    abc_labels = _classify_abc(vol_share)
-    xyz_labels = _classify_xyz(cv_series)
-
-    with st.expander("B. Financial, Expiry & Per-Medicine Stock/Cost Override (₹)", expanded=True):
-        f1, f2, f3 = st.columns(3)
-        with f1:
-            default_unit_price_inr = st.number_input(
-                "Default Cost per Unit / Pack (₹)",
-                min_value=1.0,
-                max_value=10000.0,
-                value=120.0,
-                step=10.0,
-            )
-        with f2:
-            shelf_life_months = st.slider(
-                "Average Remaining Shelf Life (Months)",
-                min_value=2,
-                max_value=24,
-                value=6,
-                step=1,
-            )
-        with f3:
-            expiry_risk_factor = st.slider(
-                "Excess Stock Expiry Rate (%)",
-                min_value=10,
-                max_value=100,
-                value=50,
-                step=5,
-            )
-
-        st.markdown("**Per-Medicine Custom Override:**")
-        o1, o2, o3, o4 = st.columns(4)
-        with o1:
-            override_med = st.selectbox("Select Medicine to Override", options=med_cols)
-        with o2:
-            enable_override = st.checkbox("Apply Custom Stock & Price", value=False)
-        with o3:
-            custom_stock_units = st.number_input(
-                "Custom Current Stock (Units)",
-                min_value=0.0,
-                max_value=1000000.0,
-                value=float(round(mean_monthly[override_med] * stock_months_cover, 1)),
-                step=50.0,
-            )
-        with o4:
-            custom_price_inr = st.number_input(
-                "Custom Unit Price (₹)",
-                min_value=1.0,
-                max_value=50000.0,
-                value=float(default_unit_price_inr),
-                step=10.0,
-            )
-
-    surge_multiplier = 1.0 + (surge_pct / 100.0)
-    simulated_monthly_demand = mean_monthly * surge_multiplier
-    current_stock_series = (mean_monthly * stock_months_cover).copy()
-    unit_price_series = pd.Series(float(default_unit_price_inr), index=med_cols)
-
-    if enable_override:
-        current_stock_series[override_med] = float(custom_stock_units)
-        unit_price_series[override_med] = float(custom_price_inr)
-
-    days_of_cover_series = pd.Series(
-        np.round(
-            np.where(
-                simulated_monthly_demand > 0,
-                (current_stock_series / simulated_monthly_demand) * 30.0,
-                999.0,
-            ),
-            1,
-        ),
-        index=med_cols,
-    )
-
-    risk_threshold_days = supplier_delay_days + 7
-    stockout_flag = np.where(
-        days_of_cover_series <= risk_threshold_days,
-        "High Stock-Out Risk",
-        np.where(
-            days_of_cover_series <= risk_threshold_days + 10,
-            "Watchlist",
-            "Healthy",
-        ),
-    )
-
-    proj_3m_demand = simulated_monthly_demand * 3.0
-    max_absorbable_before_expiry = simulated_monthly_demand * shelf_life_months
-    excess_units_at_risk = np.maximum(
-        0.0,
-        (current_stock_series - max_absorbable_before_expiry) * (expiry_risk_factor / 100.0),
-    )
-    estimated_expiry_loss_inr = np.round(excess_units_at_risk * unit_price_series, 2)
-
-    summary_df = pd.DataFrame({
-        "Medicine": med_cols,
-        "12M Total Units": np.round(total_vol.values, 1),
-        "Volume Share (%)": np.round(vol_share.values * 100.0, 2),
-        "CV (Volatility)": np.round(cv_series.values, 2),
-        "ABC": [abc_labels.get(m, "C") for m in med_cols],
-        "XYZ": [xyz_labels.get(m, "Z") for m in med_cols],
-    })
-    summary_df["ABC-XYZ"] = summary_df["ABC"] + summary_df["XYZ"]
-    summary_df["Simulated Monthly Demand"] = np.round(
-        [simulated_monthly_demand[m] for m in med_cols], 1
-    )
-    summary_df["3M Simulated Demand"] = np.round([proj_3m_demand[m] for m in med_cols], 1)
-    summary_df["Current Stock (Units)"] = np.round(
-        [current_stock_series[m] for m in med_cols], 1
-    )
-    summary_df["Days of Cover"] = [days_of_cover_series[m] for m in med_cols]
-    summary_df["Stock Status"] = stockout_flag
-    summary_df["Est. Expiry Loss (₹)"] = [estimated_expiry_loss_inr[m] for m in med_cols]
-    summary_df["Recommended Action"] = summary_df["ABC-XYZ"].map(_action_recommendation)
-
-    summary_df = summary_df.sort_values(
-        by=["12M Total Units", "Est. Expiry Loss (₹)"],
-        ascending=[False, False],
-    ).reset_index(drop=True)
-
-    high_risk_count = int((summary_df["Stock Status"] == "High Stock-Out Risk").sum())
-    watchlist_count = int((summary_df["Stock Status"] == "Watchlist").sum())
-    total_expiry_loss_inr = float(summary_df["Est. Expiry Loss (₹)"].sum())
-    top_risk_meds = summary_df[summary_df["Stock Status"] == "High Stock-Out Risk"][
-        "Medicine"
-    ].tolist()
-    top_vol_med = summary_df.iloc[0]["Medicine"]
-    most_volatile_row = summary_df.sort_values("CV (Volatility)", ascending=False).iloc[0]
-
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Simulated Demand Shift", f"{surge_pct:+d}%")
-    k2.metric("High Stock-Out Risk SKUs", f"{high_risk_count} / {len(med_cols)}")
-    k3.metric("Watchlist SKUs", f"{watchlist_count}")
-    k4.metric("Est. Expiry Loss Exposure", f"₹{total_expiry_loss_inr:,.0f}")
-
-    # Executive Action Brief + One-Click CSV Download
-    st.markdown("### C. Executive Action Brief & Report Export")
-    exec_col, dl_col = st.columns([3, 1])
-
-    with exec_col:
-        risk_text = (
-            f"Immediate reorder needed for **{', '.join(top_risk_meds[:4])}** "
-            f"(cover <= {risk_threshold_days} days)."
-            if top_risk_meds
-            else "No immediate stock-out breaches under current assumptions."
-        )
-        st.info(
-            f"- **Dominant Volume Driver:** **{top_vol_med}** leads 12-month utilization.\n"
-            f"- **Highest Demand Volatility:** **{most_volatile_row['Medicine']}** "
-            f"(CV = {most_volatile_row['CV (Volatility)']}, Class {most_volatile_row['ABC-XYZ']}).\n"
-            f"- **Stock-Out Status ({surge_pct:+d}% shift, {supplier_delay_days}d delay):** {risk_text}\n"
-            f"- **Financial Expiry Exposure:** Estimated **₹{total_expiry_loss_inr:,.0f}** across "
-            f"{shelf_life_months}-month remaining shelf life."
-        )
-
-    with dl_col:
-        csv_bytes = summary_df.to_csv(index=False).encode("utf-8")
+        csv_bytes = display_df.to_csv().encode("utf-8")
         st.download_button(
-            label="📥 Download Risk Report (CSV)",
+            label="⬇️ Download Forecast & Stock Report (CSV)",
             data=csv_bytes,
-            file_name="medicine_inventory_risk_report.csv",
-            mime="text/csv",
-            width="stretch",
+            file_name=f"{selected_cat}_forecast_report.csv",
+            mime="text/csv"
         )
 
-    v1, v2 = st.columns(2)
-    with v1:
-        st.markdown("#### Days of Stock Cover vs. Risk Threshold")
-        fig_cover = px.bar(
-            summary_df,
-            x="Medicine",
-            y="Days of Cover",
-            color="Stock Status",
-            color_discrete_map={
-                "High Stock-Out Risk": "#E53935",
-                "Watchlist": "#FB8C00",
-                "Healthy": "#2E7D32",
-            },
-            hover_data=["ABC-XYZ", "Simulated Monthly Demand", "Current Stock (Units)"],
-        )
-        fig_cover.add_hline(
-            y=risk_threshold_days,
-            line_dash="dash",
-            line_color="#B71C1C",
-            annotation_text=f"Risk Threshold ({risk_threshold_days}d)",
-        )
-        fig_cover.update_layout(height=360, xaxis_title="Medicine", yaxis_title="Days of Cover")
-        st.plotly_chart(fig_cover, width="stretch")
+with tab2:
+    st.markdown(f"### Month vs Year Consumption Heatmap — **{selected_cat}**")
+    hm_df = pd.DataFrame({
+        "Year": cat_series.index.year,
+        "Month": cat_series.index.month,
+        "Value": cat_series.values
+    }).pivot_table(index="Year", columns="Month", values="Value", aggfunc="mean")
 
-    with v2:
-        st.markdown("#### ABC-XYZ Matrix Distribution")
-        matrix_counts = (
-            summary_df.groupby(["ABC", "XYZ"]).size().reset_index(name="Medicine Count")
-        )
-        fig_matrix = px.density_heatmap(
-            matrix_counts,
-            x="XYZ",
-            y="ABC",
-            z="Medicine Count",
-            text_auto=True,
-            color_continuous_scale="Blues",
-            category_orders={"ABC": ["A", "B", "C"], "XYZ": ["X", "Y", "Z"]},
-        )
-        fig_matrix.update_layout(height=360)
-        st.plotly_chart(fig_matrix, width="stretch")
+    fig_hm, ax_hm = plt.subplots(figsize=(10, 3.8))
+    sns.heatmap(hm_df, annot=True, fmt=".0f", cmap="YlGnBu", ax=ax_hm)
+    ax_hm.set_xlabel("Month (1 = Jan, 12 = Dec)")
+    st.pyplot(fig_hm)
 
-    st.markdown("#### Prescriptive Inventory & Expiry Risk Table")
-    filter_status = st.multiselect(
-        "Filter by Stock Status",
-        options=["High Stock-Out Risk", "Watchlist", "Healthy"],
-        default=["High Stock-Out Risk", "Watchlist", "Healthy"],
-    )
-    filtered_df = summary_df[summary_df["Stock Status"].isin(filter_status)]
+    if len(cat_series) >= 24:
+        st.markdown("### 🧩 Seasonal Decomposition (Trend, Seasonality, Residual)")
+        decomp = seasonal_decompose(cat_series, model="additive", period=12)
+        fig_dec, axes = plt.subplots(3, 1, figsize=(10, 6), sharex=True)
+        axes[0].plot(decomp.trend, color="#1f77b4")
+        axes[0].set_title("Trend")
+        axes[1].plot(decomp.seasonal, color="#ff7f0e")
+        axes[1].set_title("Seasonality")
+        axes[2].plot(decomp.resid, color="#2ca02c")
+        axes[2].set_title("Residual")
+        for a in axes:
+            a.grid(True, alpha=0.3)
+        plt.tight_layout()
+        st.pyplot(fig_dec)
+    else:
+        st.caption("Seasonal decomposition-ku atleast 24 months data irundha innum clear-ah kaatum.")
 
-    st.dataframe(
-        filtered_df[[
-            "Medicine",
-            "ABC-XYZ",
-            "CV (Volatility)",
-            "Simulated Monthly Demand",
-            "3M Simulated Demand",
-            "Days of Cover",
-            "Stock Status",
-            "Est. Expiry Loss (₹)",
-            "Recommended Action",
-        ]],
-        width="stretch",
-        hide_index=True,
-    )
-    
+with tab3:
+    st.markdown("### 📊 Pareto (80/20) Volume Distribution Across Categories")
+    pareto_df = pd.DataFrame({"Total_Volume": cat_totals})
+    pareto_df["Cumulative_Pct"] = (pareto_df["Total_Volume"].cumsum() / pareto_df["Total_Volume"].sum()) * 100
+
+    fig_p, ax1 = plt.subplots(figsize=(10, 4))
+    top_n = min(15, len(pareto_df))
+    p_sub = pareto_df.iloc[:top_n]
+    ax1.bar(p_sub.index, p_sub["Total_Volume"], color="#4c72b0", alpha=0.85)
+    ax1.set_ylabel("Total Volume", color="#4c72b0")
+    ax1.tick_params(axis="x", rotation=45)
+
+    ax2 = ax1.twinx()
+    ax2.plot(p_sub.index, p_sub["Cumulative_Pct"], color="#d62728", marker="o")
+    ax2.axhline(80, color="#d62728", linestyle="--", linewidth=1, alpha=0.7)
+    ax2.set_ylabel("Cumulative %", color="#d62728")
+    ax2.set_ylim(0, 105)
+    st.pyplot(fig_p)
+
+    if len(categories) > 1:
+        st.markdown("### 🔗 Cross-Category Correlation Matrix")
+        corr_sub = data[categories[:min(12, len(categories))]].corr()
+        fig_c, ax_c = plt.subplots(figsize=(8, 5))
+        sns.heatmap(corr_sub, annot=False, cmap="coolwarm", center=0, ax=ax_c)
+        st.pyplot(fig_c)
