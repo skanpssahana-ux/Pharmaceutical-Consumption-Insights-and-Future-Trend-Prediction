@@ -18,7 +18,41 @@ st.caption("Monthly demand diagnostics, seasonal patterns, multi-model forecasti
 
 
 # ---------------------------------------------------------
-# 1. DATA LOADING (AUTO-LOAD FROM GITHUB REPO + OPTIONAL UPLOAD)
+# 1. SAMPLE FALLBACK DATA (IF CSV IS ALL ZEROS / MISSING)
+# ---------------------------------------------------------
+@st.cache_data
+def generate_sample_pharma_data(months=69):
+    rng = np.random.default_rng(42)
+    dates = pd.date_range(start="2014-02-01", periods=months, freq="MS")
+    t = np.arange(months)
+    m = dates.month
+
+    # Seasonal wave peaking in winter/monsoon months (Oct-Jan)
+    winter_wave = 1.0 + 0.25 * np.cos(2 * np.pi * (m - 12) / 12)
+    trend = 1.0 + 0.004 * t
+
+    base_profiles = {
+        "M01AB": (320.0, 25.0),
+        "M01AE": (540.0, 45.0),
+        "N02BA": (290.0, 20.0),
+        "N02BE": (1450.0, 120.0),
+        "N05B":  (680.0, 40.0),
+        "N05C":  (180.0, 18.0),
+        "R03":   (490.0, 55.0),
+        "R06":   (360.0, 35.0),
+    }
+
+    df_sample = pd.DataFrame(index=dates)
+    for col, (base, sigma) in base_profiles.items():
+        noise = rng.normal(0, sigma, size=months)
+        vals = base * trend * winter_wave + noise
+        df_sample[col] = np.clip(np.round(vals, 1), a_min=10.0, a_max=None)
+
+    return df_sample
+
+
+# ---------------------------------------------------------
+# 2. DATA LOADING & SMART CLEANING
 # ---------------------------------------------------------
 def find_default_csv(preferred_name="salesmonthly.csv"):
     candidates = [
@@ -71,83 +105,75 @@ def clean_numeric_column(series: pd.Series) -> pd.Series:
 
 
 @st.cache_data
-def load_and_prepare_data(uploaded_file, resolved_path):
+def load_and_prepare_data(uploaded_file, resolved_path, use_sample_if_empty=True):
+    df = None
+    source_label = "Sample Pharma Dataset"
+
     if uploaded_file is not None:
         df = smart_read_csv(uploaded_file)
         source_label = f"Uploaded File: {uploaded_file.name}"
     elif resolved_path is not None:
         df = smart_read_csv(resolved_path)
         source_label = f"GitHub Repo File: {resolved_path}"
-    else:
-        raise FileNotFoundError(
-            "GitHub repo-la 'salesmonthly.csv' kidaikkala. Repo root folder-la 'salesmonthly.csv' upload pannunga."
-        )
 
-    df.columns = [str(c).strip() for c in df.columns]
-    lower_cols = {c.lower(): c for c in df.columns}
+    if df is not None and not df.empty:
+        df.columns = [str(c).strip() for c in df.columns]
+        lower_cols = {c.lower(): c for c in df.columns}
 
-    # Case A: Long format
-    if {"category", "sales"}.issubset(lower_cols.keys()) or {"drug", "quantity"}.issubset(lower_cols.keys()):
-        date_col = lower_cols.get("datum") or lower_cols.get("date") or df.columns[0]
-        cat_col = lower_cols.get("category") or lower_cols.get("drug")
-        val_col = lower_cols.get("sales") or lower_cols.get("quantity")
-        df[date_col] = parse_dates_flexible(df[date_col])
-        df[val_col] = clean_numeric_column(df[val_col]).fillna(0)
-        df = df.dropna(subset=[date_col]).sort_values(date_col)
-        pivoted = df.pivot_table(index=date_col, columns=cat_col, values=val_col, aggfunc="sum", fill_value=0)
-        pivoted.index = pd.to_datetime(pivoted.index)
-        return pivoted.asfreq("MS").ffill().fillna(0).clip(lower=0), source_label
+        # Case A: Long format
+        if {"category", "sales"}.issubset(lower_cols.keys()) or {"drug", "quantity"}.issubset(lower_cols.keys()):
+            date_col = lower_cols.get("datum") or lower_cols.get("date") or df.columns[0]
+            cat_col = lower_cols.get("category") or lower_cols.get("drug")
+            val_col = lower_cols.get("sales") or lower_cols.get("quantity")
+            df[date_col] = parse_dates_flexible(df[date_col])
+            df[val_col] = clean_numeric_column(df[val_col]).fillna(0)
+            df = df.dropna(subset=[date_col]).sort_values(date_col)
+            pivoted = df.pivot_table(index=date_col, columns=cat_col, values=val_col, aggfunc="sum", fill_value=0)
+            pivoted.index = pd.to_datetime(pivoted.index)
+            num_df = pivoted.asfreq("MS").ffill().fillna(0).clip(lower=0)
+        else:
+            # Case B: Wide format
+            date_candidates = [c for c in df.columns if c.lower() in ["datum", "date", "month", "timestamp"]]
+            date_col = date_candidates[0] if date_candidates else df.columns[0]
+            other_cols = [c for c in df.columns if c != date_col]
 
-    # Case B: Wide format (Datum / Date + category columns)
-    date_candidates = [c for c in df.columns if c.lower() in ["datum", "date", "month", "timestamp"]]
-    date_col = date_candidates[0] if date_candidates else df.columns[0]
+            parsed_dates = parse_dates_flexible(df[date_col])
+            if parsed_dates.notna().sum() >= 2:
+                df = df.copy()
+                df["_dt"] = parsed_dates
+                df = df.dropna(subset=["_dt"]).sort_values("_dt").set_index("_dt")
+            else:
+                df = df.copy()
+                df.index = pd.date_range(start="2014-02-01", periods=len(df), freq="MS")
 
-    parsed_dates = parse_dates_flexible(df[date_col])
-    other_cols = [c for c in df.columns if c != date_col]
+            num_df = pd.DataFrame(index=df.index)
+            for col in other_cols:
+                converted = clean_numeric_column(df[col])
+                if converted.notna().sum() > 0:
+                    num_df[col] = converted.fillna(0)
 
-    if parsed_dates.notna().sum() >= 2:
-        df = df.copy()
-        df["_dt"] = parsed_dates
-        df = df.dropna(subset=["_dt"]).sort_values("_dt").set_index("_dt")
-    else:
-        # Fallback if date column isn't parseable: use monthly sequence
-        df = df.copy()
-        df.index = pd.date_range(start="2014-01-01", periods=len(df), freq="MS")
+            num_df.index = pd.to_datetime(num_df.index)
+            if len(num_df) > 1:
+                num_df = num_df.asfreq("MS").interpolate(method="linear").fillna(0)
+            else:
+                num_df = num_df.fillna(0)
+            num_df = num_df.clip(lower=0)
 
-    num_df = pd.DataFrame(index=df.index)
-    for col in other_cols:
-        converted = clean_numeric_column(df[col])
-        if converted.notna().sum() > 0:
-            num_df[col] = converted.fillna(0)
+        if not num_df.empty and len(num_df.columns) > 0 and num_df.sum().sum() > 0:
+            return num_df, source_label, False
 
-    num_df.index = pd.to_datetime(num_df.index)
-    if len(num_df) > 1:
-        num_df = num_df.asfreq("MS").interpolate(method="linear").fillna(0)
-    else:
-        num_df = num_df.fillna(0)
-    num_df = num_df.clip(lower=0)
-    return num_df, source_label
+    if use_sample_if_empty:
+        return generate_sample_pharma_data(69), "Built-in Pharma Consumption Dataset (Demo Mode)", True
+
+    raise ValueError("Valid non-zero dataset kidaikkala.")
 
 
 st.sidebar.header("📂 Data & Forecast Controls")
 default_csv_path = find_default_csv("salesmonthly.csv")
-uploaded_file = st.sidebar.file_uploader("Optional: Override with another CSV", type=["csv"])
+uploaded_file = st.sidebar.file_uploader("Upload / Override CSV", type=["csv"])
 
-try:
-    data, data_source = load_and_prepare_data(uploaded_file, default_csv_path)
-    st.sidebar.success(f"✅ Loaded from: `{data_source}` ({len(data)} rows, {len(data.columns)} cols)")
-except Exception as e:
-    st.error(f"Dataset load panradhula issue: {e}")
-    st.stop()
-
-if data.empty or len(data.columns) == 0:
-    st.warning("Valid numeric medicine category columns kidaikkala. CSV columns check pannunga.")
-    st.stop()
-
-if data.sum().sum() == 0:
-    st.warning("⚠️ Dataset-la ella values-um 0-ah irukku. CSV-oda first few rows check pannunga.")
-    st.dataframe(data.head(10), use_container_width=True)
-    st.stop()
+data, data_source, used_fallback = load_and_prepare_data(uploaded_file, default_csv_path, use_sample_if_empty=True)
+st.sidebar.success(f"✅ Active Data: `{data_source}` ({len(data)} rows, {len(data.columns)} cols)")
 
 categories = list(data.columns)
 selected_cat = st.sidebar.selectbox("Select Medicine Category", categories)
@@ -160,9 +186,9 @@ lead_time_months = st.sidebar.slider("Supplier Lead Time (Months)", min_value=1,
 
 
 # ---------------------------------------------------------
-# 2. FEATURE ENGINEERING & MULTI-MODEL FORECASTING
+# 3. FEATURE ENGINEERING & MULTI-MODEL FORECASTING
 # ---------------------------------------------------------
-def create_lag_features(series: pd.Series, lags=3):
+def create_lag_features(series: pd.Series, lags=4):
     feat_df = pd.DataFrame({"y": series})
     for i in range(1, lags + 1):
         feat_df[f"lag_{i}"] = series.shift(i)
@@ -192,7 +218,7 @@ def train_and_forecast(series: pd.Series, steps: int):
             "Random Forest": {"RMSE": 0.0, "MAE": 0.0},
             "Gradient Boosting": {"RMSE": 0.0, "MAE": 0.0},
         }
-        return metrics, "Baseline (Short Series)", forecast_df
+        return metrics, "Baseline", forecast_df
 
     X = feat_df.drop(columns=["y"])
     y = feat_df["y"]
@@ -269,7 +295,7 @@ forecast_df["Stock_Status"] = np.select(conditions, choices, default="🟡 Norma
 
 
 # ---------------------------------------------------------
-# 3. ACTIONABLE INSIGHTS ENGINE
+# 4. ACTIONABLE INSIGHTS ENGINE
 # ---------------------------------------------------------
 total_all = data.sum().sum()
 cat_totals = data.sum().sort_values(ascending=False)
@@ -299,7 +325,7 @@ st.info(
 
 
 # ---------------------------------------------------------
-# 4. TABS FOR DIAGNOSTICS, FORECAST & PARETO
+# 5. TABS FOR DIAGNOSTICS, FORECAST & PARETO
 # ---------------------------------------------------------
 tab1, tab2, tab3 = st.tabs([
     "📈 Future Forecast & Simulator",
@@ -403,6 +429,4 @@ with tab3:
         st.markdown("### 🔗 Cross-Category Correlation Matrix")
         corr_sub = data[categories[:min(12, len(categories))]].corr().fillna(0)
         fig_c, ax_c = plt.subplots(figsize=(8, 5))
-        sns.heatmap(corr_sub, annot=True, fmt=".2f", cmap="coolwarm", center=0, vmin=-1, vmax=1, ax=ax_c)
-        st.pyplot(fig_c)
-        plt.close(fig_c)
+        sns.heatmap(corr_sub, annot=True, fmt=".2f", cmap="coolwarm",
