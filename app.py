@@ -49,6 +49,15 @@ def smart_read_csv(source):
     return df
 
 
+def parse_dates_flexible(col_series: pd.Series) -> pd.Series:
+    parsed = pd.to_datetime(col_series, errors="coerce")
+    if parsed.notna().sum() < len(col_series) * 0.5:
+        parsed_dayfirst = pd.to_datetime(col_series, dayfirst=True, errors="coerce")
+        if parsed_dayfirst.notna().sum() > parsed.notna().sum():
+            parsed = parsed_dayfirst
+    return parsed
+
+
 def clean_numeric_column(series: pd.Series) -> pd.Series:
     if pd.api.types.is_numeric_dtype(series):
         return pd.to_numeric(series, errors="coerce")
@@ -82,7 +91,7 @@ def load_and_prepare_data(uploaded_file, resolved_path):
         date_col = lower_cols.get("datum") or lower_cols.get("date") or df.columns[0]
         cat_col = lower_cols.get("category") or lower_cols.get("drug")
         val_col = lower_cols.get("sales") or lower_cols.get("quantity")
-        df[date_col] = pd.to_datetime(df[date_col], errors="coerce")
+        df[date_col] = parse_dates_flexible(df[date_col])
         df[val_col] = clean_numeric_column(df[val_col]).fillna(0)
         df = df.dropna(subset=[date_col]).sort_values(date_col)
         pivoted = df.pivot_table(index=date_col, columns=cat_col, values=val_col, aggfunc="sum", fill_value=0)
@@ -93,13 +102,20 @@ def load_and_prepare_data(uploaded_file, resolved_path):
     date_candidates = [c for c in df.columns if c.lower() in ["datum", "date", "month", "timestamp"]]
     date_col = date_candidates[0] if date_candidates else df.columns[0]
 
-    df[date_col] = pd.to_datetime(df[date_col], errors="coerce")
-    df = df.dropna(subset=[date_col]).sort_values(date_col).set_index(date_col)
+    parsed_dates = parse_dates_flexible(df[date_col])
+    other_cols = [c for c in df.columns if c != date_col]
+
+    if parsed_dates.notna().sum() >= 2:
+        df = df.copy()
+        df["_dt"] = parsed_dates
+        df = df.dropna(subset=["_dt"]).sort_values("_dt").set_index("_dt")
+    else:
+        # Fallback if date column isn't parseable: use monthly sequence
+        df = df.copy()
+        df.index = pd.date_range(start="2014-01-01", periods=len(df), freq="MS")
 
     num_df = pd.DataFrame(index=df.index)
-    for col in df.columns:
-        if col == date_col:
-            continue
+    for col in other_cols:
         converted = clean_numeric_column(df[col])
         if converted.notna().sum() > 0:
             num_df[col] = converted.fillna(0)
@@ -126,6 +142,11 @@ except Exception as e:
 
 if data.empty or len(data.columns) == 0:
     st.warning("Valid numeric medicine category columns kidaikkala. CSV columns check pannunga.")
+    st.stop()
+
+if data.sum().sum() == 0:
+    st.warning("⚠️ Dataset-la ella values-um 0-ah irukku. CSV-oda first few rows check pannunga.")
+    st.dataframe(data.head(10), use_container_width=True)
     st.stop()
 
 categories = list(data.columns)
@@ -232,7 +253,6 @@ def train_and_forecast(series: pd.Series, steps: int):
 cat_series = data[selected_cat]
 metrics, best_model_name, forecast_df = train_and_forecast(cat_series, horizon_months)
 
-# What-If Stock Calculations
 forecast_df["Adjusted_Demand"] = forecast_df["Base_Forecast"] * (1 + surge_pct / 100.0)
 forecast_df["Safety_Stock"] = forecast_df["Adjusted_Demand"] * (safety_buffer_pct / 100.0)
 forecast_df["Recommended_Order_Qty"] = np.ceil(
@@ -381,8 +401,8 @@ with tab3:
 
     if len(categories) > 1:
         st.markdown("### 🔗 Cross-Category Correlation Matrix")
-        corr_sub = data[categories[:min(12, len(categories))]].corr()
+        corr_sub = data[categories[:min(12, len(categories))]].corr().fillna(0)
         fig_c, ax_c = plt.subplots(figsize=(8, 5))
-        sns.heatmap(corr_sub, annot=False, cmap="coolwarm", center=0, ax=ax_c)
+        sns.heatmap(corr_sub, annot=True, fmt=".2f", cmap="coolwarm", center=0, vmin=-1, vmax=1, ax=ax_c)
         st.pyplot(fig_c)
         plt.close(fig_c)
