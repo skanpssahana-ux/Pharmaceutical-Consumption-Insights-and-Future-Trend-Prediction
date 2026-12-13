@@ -34,13 +34,40 @@ def find_default_csv(preferred_name="salesmonthly.csv"):
     return csv_files[0] if csv_files else None
 
 
+def smart_read_csv(source):
+    try:
+        df = pd.read_csv(source, sep=None, engine="python")
+    except Exception:
+        if hasattr(source, "seek"):
+            source.seek(0)
+        df = pd.read_csv(source)
+
+    if len(df.columns) == 1 and ";" in str(df.columns[0]):
+        if hasattr(source, "seek"):
+            source.seek(0)
+        df = pd.read_csv(source, sep=";")
+    return df
+
+
+def clean_numeric_column(series: pd.Series) -> pd.Series:
+    if pd.api.types.is_numeric_dtype(series):
+        return pd.to_numeric(series, errors="coerce")
+    cleaned = (
+        series.astype(str)
+        .str.strip()
+        .str.replace(" ", "", regex=False)
+        .str.replace(",", ".", regex=False)
+    )
+    return pd.to_numeric(cleaned, errors="coerce")
+
+
 @st.cache_data
 def load_and_prepare_data(uploaded_file, resolved_path):
     if uploaded_file is not None:
-        df = pd.read_csv(uploaded_file)
+        df = smart_read_csv(uploaded_file)
         source_label = f"Uploaded File: {uploaded_file.name}"
     elif resolved_path is not None:
-        df = pd.read_csv(resolved_path)
+        df = smart_read_csv(resolved_path)
         source_label = f"GitHub Repo File: {resolved_path}"
     else:
         raise FileNotFoundError(
@@ -56,6 +83,7 @@ def load_and_prepare_data(uploaded_file, resolved_path):
         cat_col = lower_cols.get("category") or lower_cols.get("drug")
         val_col = lower_cols.get("sales") or lower_cols.get("quantity")
         df[date_col] = pd.to_datetime(df[date_col], errors="coerce")
+        df[val_col] = clean_numeric_column(df[val_col]).fillna(0)
         df = df.dropna(subset=[date_col]).sort_values(date_col)
         pivoted = df.pivot_table(index=date_col, columns=cat_col, values=val_col, aggfunc="sum", fill_value=0)
         pivoted.index = pd.to_datetime(pivoted.index)
@@ -68,12 +96,13 @@ def load_and_prepare_data(uploaded_file, resolved_path):
     df[date_col] = pd.to_datetime(df[date_col], errors="coerce")
     df = df.dropna(subset=[date_col]).sort_values(date_col).set_index(date_col)
 
-    num_df = df.select_dtypes(include=[np.number]).copy()
+    num_df = pd.DataFrame(index=df.index)
     for col in df.columns:
-        if col not in num_df.columns:
-            converted = pd.to_numeric(df[col], errors="coerce")
-            if converted.notna().sum() > 0:
-                num_df[col] = converted
+        if col == date_col:
+            continue
+        converted = clean_numeric_column(df[col])
+        if converted.notna().sum() > 0:
+            num_df[col] = converted.fillna(0)
 
     num_df.index = pd.to_datetime(num_df.index)
     if len(num_df) > 1:
@@ -136,7 +165,6 @@ def train_and_forecast(series: pd.Series, steps: int):
     )
 
     if len(feat_df) < 3:
-        # Fallback for very short series
         base_val = float(max(0.0, series.iloc[-1]))
         forecast_df = pd.DataFrame({"Month": future_dates, "Base_Forecast": [base_val] * steps}).set_index("Month")
         metrics = {
