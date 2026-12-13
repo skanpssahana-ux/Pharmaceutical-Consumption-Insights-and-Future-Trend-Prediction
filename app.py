@@ -167,6 +167,17 @@ def load_and_prepare_data(uploaded_file, resolved_path, use_sample_if_empty=True
     raise ValueError("Valid non-zero dataset kidaikkala.")
 
 
+atc_names = {
+    "M01AB": "M01AB (Anti-inflam)",
+    "M01AE": "M01AE (Ibuprofen)",
+    "N02BA": "N02BA (Salicylic)",
+    "N02BE": "N02BE (Paracetamol)",
+    "N05B": "N05B (Anxiolytic)",
+    "N05C": "N05C (Hypnotic)",
+    "R03": "R03 (Asthma/COPD)",
+    "R06": "R06 (Antihistamine)",
+}
+
 st.sidebar.header("📂 Data & Forecast Controls")
 default_csv_path = find_default_csv("salesmonthly.csv")
 uploaded_file = st.sidebar.file_uploader("Upload / Override CSV", type=["csv"])
@@ -175,7 +186,13 @@ data, data_source, used_fallback = load_and_prepare_data(uploaded_file, default_
 st.sidebar.success(f"✅ Active Data: `{data_source}` ({len(data)} rows, {len(data.columns)} cols)")
 
 categories = list(data.columns)
-selected_cat = st.sidebar.selectbox("Select Medicine Category", categories)
+default_idx = categories.index("N02BE") if "N02BE" in categories else 0
+selected_cat = st.sidebar.selectbox(
+    "Select Medicine Category",
+    categories,
+    index=default_idx,
+    format_func=lambda c: atc_names.get(c, str(c))
+)
 horizon_months = st.sidebar.slider("Forecast Horizon (Months)", min_value=1, max_value=12, value=6)
 
 st.sidebar.subheader("🎛️ What-If Stock Simulator")
@@ -296,6 +313,7 @@ forecast_df["Stock_Status"] = np.select(conditions, choices, default="🟡 Norma
 # ---------------------------------------------------------
 # 4. ACTIONABLE INSIGHTS ENGINE
 # ---------------------------------------------------------
+selected_label = atc_names.get(selected_cat, str(selected_cat))
 total_all = data.sum().sum()
 cat_totals = data.sum().sort_values(ascending=False)
 pareto_share = (cat_totals.loc[selected_cat] / total_all * 100) if total_all > 0 else 0.0
@@ -316,7 +334,7 @@ col_i3.metric("Demand Volatility (CV)", f"{cv_pct:.1f}%")
 col_i4.metric("Next Month Order Qty", f"{next_month_order:,}", f"Best: {best_model_name}")
 
 st.info(
-    f"**Actionable Takeaways for `{selected_cat}`:**\n"
+    f"**Actionable Takeaways for `{selected_label}`:**\n"
     f"- **Volume Impact:** Contributes **{pareto_share:.1f}%** of overall pharmaceutical consumption.\n"
     f"- **Seasonal Pattern:** Peaks around **{peak_month_name}** ({peak_ratio_pct:+.1f}% relative to overall average); plan stock ahead of peak.\n"
     f"- **Volatility & Risk:** Coefficient of variation is **{cv_pct:.1f}%** — with a **{surge_pct}%** surge and **{safety_buffer_pct}%** buffer, next month's suggested order is **{next_month_order:,}** units."
@@ -333,7 +351,7 @@ tab1, tab2, tab3 = st.tabs([
 ])
 
 with tab1:
-    st.markdown(f"### Forecast for **{selected_cat}** (Selected Model: **{best_model_name}**)")
+    st.markdown(f"### Forecast for **{selected_label}** (Selected Model: **{best_model_name}**)")
 
     fig, ax = plt.subplots(figsize=(10, 4))
     ax.plot(cat_series.index, cat_series.values, label="Historical Consumption", marker="o", markersize=3)
@@ -343,8 +361,7 @@ with tab1:
     ax.set_xlabel("Month")
     ax.legend()
     ax.grid(True, alpha=0.3)
-    st.pyplot(fig)
-    plt.close(fig)
+    st.pyplot(fig, clear_figure=True)
 
     c1, c2 = st.columns([1, 2])
     with c1:
@@ -369,7 +386,7 @@ with tab1:
         )
 
 with tab2:
-    st.markdown(f"### Month vs Year Consumption Heatmap — **{selected_cat}**")
+    st.markdown(f"### Month vs Year Consumption Heatmap — **{selected_label}**")
     hm_df = pd.DataFrame({
         "Year": cat_series.index.year,
         "Month": cat_series.index.month,
@@ -379,8 +396,7 @@ with tab2:
     fig_hm, ax_hm = plt.subplots(figsize=(10, 3.8))
     sns.heatmap(hm_df, annot=True, fmt=".0f", cmap="YlGnBu", ax=ax_hm)
     ax_hm.set_xlabel("Month (1 = Jan, 12 = Dec)")
-    st.pyplot(fig_hm)
-    plt.close(fig_hm)
+    st.pyplot(fig_hm, clear_figure=True)
 
     if len(cat_series) >= 24:
         try:
@@ -396,8 +412,7 @@ with tab2:
             for a in axes:
                 a.grid(True, alpha=0.3)
             plt.tight_layout()
-            st.pyplot(fig_dec)
-            plt.close(fig_dec)
+            st.pyplot(fig_dec, clear_figure=True)
         except Exception as e:
             st.caption(f"Seasonal decomposition skip aagiduchu: {e}")
     else:
@@ -405,8 +420,43 @@ with tab2:
 
 with tab3:
     st.markdown("### 📊 Pareto (80/20) Volume Distribution Across Categories")
-    pareto_df = pd.DataFrame({"Total_Volume": cat_totals})
-    total_vol = pareto_df["Total_Volume"].sum()
-    pareto_df["Cumulative_Pct"] = (pareto_df["Total_Volume"].cumsum() / total_vol * 100) if total_vol > 0 else 0.0
 
-    fig_p, ax1 = plt.subplots(figsize=(10, 4))
+    pareto_df = pd.DataFrame({"Total_Volume": cat_totals})
+    total_vol = float(pareto_df["Total_Volume"].sum())
+    pareto_df["Share_%"] = (pareto_df["Total_Volume"] / total_vol * 100.0) if total_vol > 0 else 0.0
+    pareto_df["Cumulative_%"] = pareto_df["Share_%"].cumsum()
+    pareto_df["Label"] = [atc_names.get(idx, str(idx)) for idx in pareto_df.index]
+
+    fig_p, ax1 = plt.subplots(figsize=(10, 4.2))
+    top_n = min(15, len(pareto_df))
+    p_sub = pareto_df.iloc[:top_n]
+    x_pos = np.arange(len(p_sub))
+
+    ax1.bar(x_pos, p_sub["Total_Volume"].values, color="#4c72b0", alpha=0.85, label="Total Volume")
+    ax1.set_ylabel("Total Volume", color="#4c72b0")
+    ax1.set_xticks(x_pos)
+    ax1.set_xticklabels(p_sub["Label"].tolist(), rotation=30, ha="right")
+
+    ax2 = ax1.twinx()
+    ax2.plot(x_pos, p_sub["Cumulative_%"].values, color="#d62728", marker="o", linewidth=2, label="Cumulative %")
+    ax2.axhline(80, color="#d62728", linestyle="--", linewidth=1, alpha=0.7)
+    ax2.set_ylabel("Cumulative %", color="#d62728")
+    ax2.set_ylim(0, 105)
+    plt.tight_layout()
+    st.pyplot(fig_p, clear_figure=True)
+
+    st.markdown("#### 📋 Category-wise Consumption & Paracetamol (`N02BE`) Summary")
+    summary_tbl = pareto_df[["Label", "Total_Volume", "Share_%", "Cumulative_%"]].copy()
+    summary_tbl["Total_Volume"] = summary_tbl["Total_Volume"].round(0).astype(int)
+    summary_tbl["Share_%"] = summary_tbl["Share_%"].round(1)
+    summary_tbl["Cumulative_%"] = summary_tbl["Cumulative_%"].round(1)
+    st.dataframe(summary_tbl, use_container_width=True, hide_index=True)
+
+    if len(categories) > 1:
+        st.markdown("### 🔗 Cross-Category Correlation Matrix")
+        corr_sub = data[categories[:min(12, len(categories))]].corr().fillna(0)
+        fig_c, ax_c = plt.subplots(figsize=(8, 5))
+        sns.heatmap(corr_sub, annot=True, fmt=".2f", cmap="coolwarm", center=0, vmin=-1, vmax=1, ax=ax_c)
+        plt.tight_layout()
+        st.pyplot(fig_c, clear_figure=True)
+        
