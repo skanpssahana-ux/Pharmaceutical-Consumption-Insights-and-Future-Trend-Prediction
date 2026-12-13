@@ -27,7 +27,6 @@ def generate_sample_pharma_data(months=69):
     t = np.arange(months)
     m = dates.month
 
-    # Seasonal wave peaking in winter/monsoon months (Oct-Jan)
     winter_wave = 1.0 + 0.25 * np.cos(2 * np.pi * (m - 12) / 12)
     trend = 1.0 + 0.004 * t
 
@@ -36,10 +35,10 @@ def generate_sample_pharma_data(months=69):
         "M01AE": (540.0, 45.0),
         "N02BA": (290.0, 20.0),
         "N02BE": (1450.0, 120.0),
-        "N05B":  (680.0, 40.0),
-        "N05C":  (180.0, 18.0),
-        "R03":   (490.0, 55.0),
-        "R06":   (360.0, 35.0),
+        "N05B": (680.0, 40.0),
+        "N05C": (180.0, 18.0),
+        "R03": (490.0, 55.0),
+        "R06": (360.0, 35.0),
     }
 
     df_sample = pd.DataFrame(index=dates)
@@ -411,22 +410,3 @@ with tab3:
     pareto_df["Cumulative_Pct"] = (pareto_df["Total_Volume"].cumsum() / total_vol * 100) if total_vol > 0 else 0.0
 
     fig_p, ax1 = plt.subplots(figsize=(10, 4))
-    top_n = min(15, len(pareto_df))
-    p_sub = pareto_df.iloc[:top_n]
-    ax1.bar(p_sub.index, p_sub["Total_Volume"], color="#4c72b0", alpha=0.85)
-    ax1.set_ylabel("Total Volume", color="#4c72b0")
-    ax1.tick_params(axis="x", rotation=45)
-
-    ax2 = ax1.twinx()
-    ax2.plot(p_sub.index, p_sub["Cumulative_Pct"], color="#d62728", marker="o")
-    ax2.axhline(80, color="#d62728", linestyle="--", linewidth=1, alpha=0.7)
-    ax2.set_ylabel("Cumulative %", color="#d62728")
-    ax2.set_ylim(0, 105)
-    st.pyplot(fig_p)
-    plt.close(fig_p)
-
-    if len(categories) > 1:
-        st.markdown("### 🔗 Cross-Category Correlation Matrix")
-        corr_sub = data[categories[:min(12, len(categories))]].corr().fillna(0)
-        fig_c, ax_c = plt.subplots(figsize=(8, 5))
-        sns.heatmap(corr_sub, annot=True, fmt=".2f", cmap="coolwarm",
